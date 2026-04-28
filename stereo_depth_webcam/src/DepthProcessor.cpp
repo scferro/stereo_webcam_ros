@@ -2,22 +2,34 @@
 
 namespace DepthVision {
     DepthProcessor::DepthProcessor(const ApplicationConfig& config) : config_(config) {
-        // Create stereo matcher with detailed configuration
+        // Calculate P1 and P2 parameters using the proper formula
+        // P1 = 8 * channels * blockSize^2
+        // P2 = 32 * channels * blockSize^2
+        // For grayscale images, channels = 1
+        int channels = 1;
+        int blockSize = config_.sgbm_block_size;
+        int P1 = 8 * channels * blockSize * blockSize;
+        int P2 = 32 * channels * blockSize * blockSize;
+
+        // Create stereo matcher with configuration from config file
         stereo_matcher_ = cv::StereoSGBM::create(
-            0,                    // Minimum disparity 
-            64,                   // Number of disparities (must be divisible by 16)
-            5,                    // Block size for matching
-            2 * 5 * 11 * 11,      // P1 parameter (controlling smooth regions)
-            8 * 3 * 11 * 11,      // P2 parameter (controlling less smooth regions)
-            1,                    // Maximum allowed difference in disparity 
-            63,                   // Prefilter cap for normalization
-            10,                   // Uniqueness ratio for matched pixels
-            200,                  // Speckle window size to filter out noise
-            8                     // Speckle range for noise filtering
+            config_.sgbm_min_disparity,        // Minimum disparity
+            config_.sgbm_num_disparities,      // Number of disparities (must be divisible by 16)
+            config_.sgbm_block_size,           // Block size for matching
+            P1,                                 // P1 parameter (controlling smooth regions)
+            P2,                                 // P2 parameter (controlling less smooth regions)
+            config_.sgbm_disp12_max_diff,      // Maximum allowed difference in disparity
+            config_.sgbm_pre_filter_cap,       // Prefilter cap for normalization
+            config_.sgbm_uniqueness_ratio,     // Uniqueness ratio for matched pixels
+            config_.sgbm_speckle_window_size,  // Speckle window size to filter out noise
+            config_.sgbm_speckle_range         // Speckle range for noise filtering
         );
-        
-        right_matcher_ = cv::ximgproc::createRightMatcher(stereo_matcher_);
-        wls_filter_ = cv::ximgproc::createDisparityWLSFilter(stereo_matcher_);
+
+        Logger::log(Logger::Level::INFO,
+            "DepthProcessor initialized with SGBM parameters: "
+            "numDisparities=" + std::to_string(config_.sgbm_num_disparities) +
+            ", blockSize=" + std::to_string(config_.sgbm_block_size) +
+            ", P1=" + std::to_string(P1) + ", P2=" + std::to_string(P2));
     }
     
     std::tuple<cv::Mat, cv::Mat, cv::Mat> DepthProcessor::computeDepth(
@@ -42,9 +54,23 @@ namespace DepthVision {
         config_.min_depth = min_depth;
         config_.max_depth = max_depth;
     }
-    
+
+    cv::Mat DepthProcessor::preprocessFrame(const cv::Mat& frame) {
+        // Apply CLAHE (Contrast Limited Adaptive Histogram Equalization) if enabled
+        if (config_.enable_clahe) {
+            cv::Mat clahe_result;
+            cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(
+                config_.clahe_clip_limit,
+                cv::Size(config_.clahe_tile_grid_size, config_.clahe_tile_grid_size)
+            );
+            clahe->apply(frame, clahe_result);
+            return clahe_result;
+        }
+        return frame.clone();
+    }
+
     cv::Mat DepthProcessor::computeAdvancedDepth(
-        const cv::Mat& left_frame, 
+        const cv::Mat& left_frame,
         const cv::Mat& right_frame,
         const cv::Mat& Q_matrix
     ) {
@@ -59,12 +85,21 @@ namespace DepthVision {
         cv::cvtColor(left_frame, left_gray, cv::COLOR_BGR2GRAY);
         cv::cvtColor(right_frame, right_gray, cv::COLOR_BGR2GRAY);
 
+        // Apply preprocessing (CLAHE) to improve contrast
+        left_gray = preprocessFrame(left_gray);
+        right_gray = preprocessFrame(right_gray);
+
         // Compute disparity
         cv::Mat disparity;
         try {
             stereo_matcher_->compute(left_gray, right_gray, disparity);
         } catch (const cv::Exception& e) {
             Logger::log(Logger::Level::ERROR, "Disparity computation failed: " + std::string(e.what()));
+            return cv::Mat();
+        }
+
+        if (disparity.empty()) {
+            Logger::log(Logger::Level::ERROR, "Disparity computation produced empty result");
             return cv::Mat();
         }
 
@@ -89,7 +124,7 @@ namespace DepthVision {
         // Filter out extreme depths
         cv::Mat mask;
         cv::inRange(depth_map, config_.min_depth, config_.max_depth, mask);
-        
+
         cv::Mat filtered_depth_map;
         depth_map.copyTo(filtered_depth_map, mask);
 
@@ -97,29 +132,9 @@ namespace DepthVision {
     }
     
     cv::Mat DepthProcessor::filterDepthMap(const cv::Mat& depth_map) {
-        // Ensure the depth map is in 32-bit floating-point format
-        cv::Mat filtered_depth;
-        if (depth_map.type() != CV_32F) {
-            depth_map.convertTo(filtered_depth, CV_32F);
-        } else {
-            filtered_depth = depth_map.clone();
-        }
-        
-        // Median filtering to remove noise
-        cv::Mat median_filtered;
-        cv::medianBlur(filtered_depth, median_filtered, 3);
-        
-        // Bilateral filtering with explicit checks
-        try {
-            cv::Mat bilateral_filtered;
-            cv::bilateralFilter(median_filtered, bilateral_filtered, 7, 75, 75);
-            return bilateral_filtered;
-        } catch (const cv::Exception& e) {
-            // If bilateral filtering fails, return median filtered image
-            Logger::log(Logger::Level::WARNING, 
-                "Bilateral filtering failed. Returning median filtered depth map.");
-            return median_filtered;
-        }
+        // Just return the depth map as-is
+        // (Median blur doesn't work on floating-point depth values)
+        return depth_map;
     }
     
     cv::Mat DepthProcessor::createDepthVisualization(const cv::Mat& depth_map) {

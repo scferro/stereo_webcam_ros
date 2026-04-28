@@ -23,29 +23,46 @@ namespace DepthVision {
         int camera_index = 0;
         cv::Size combined_size{1280, 480};
         cv::Size single_size{640, 480};
-        
+
         // Depth estimation parameters
         float min_depth = 0.1f;
         float max_depth = 4.0f;
-        
+
+        // SGBM stereo matching parameters
+        int sgbm_num_disparities = 128;
+        int sgbm_block_size = 9;
+        int sgbm_min_disparity = 0;
+        int sgbm_uniqueness_ratio = 10;
+        int sgbm_speckle_window_size = 200;
+        int sgbm_speckle_range = 8;
+        int sgbm_pre_filter_cap = 63;
+        int sgbm_disp12_max_diff = 1;
+
+        // Preprocessing parameters
+        bool enable_clahe = true;
+        double clahe_clip_limit = 2.0;
+        int clahe_tile_grid_size = 8;
+
         // Visualization flags
         bool show_depth = true;
         bool show_raw = true;
-        
+
         // Frame rate control
         double frame_rate = 30.0;
-        
+        double rgb_frame_rate = 30.0;      // RGB image publishing rate
+        double depth_frame_rate = 10.0;    // Depth computation rate
+
         // ROS parameters
         std::string camera_name = "stereo_camera";
         std::string rgb_frame_id = "camera_rgb_optical_frame";
         std::string depth_frame_id = "camera_depth_optical_frame";
-        
+
         // Calibration file path
         std::string calibration_path = "";
-        
+
         // Path to the loaded config file (for reference to find calibration file)
         std::string config_file_path = "";
-        
+
         // JSON storage for calibration data
         nlohmann::json calibration_data;
 
@@ -123,7 +140,17 @@ namespace DepthVision {
                     
                     if (config["camera"]["frame_rate"])
                         frame_rate = config["camera"]["frame_rate"].as<double>();
-                    
+
+                    if (config["camera"]["rgb_frame_rate"])
+                        rgb_frame_rate = config["camera"]["rgb_frame_rate"].as<double>();
+                    else
+                        rgb_frame_rate = frame_rate;  // Default to main frame_rate
+
+                    if (config["camera"]["depth_frame_rate"])
+                        depth_frame_rate = config["camera"]["depth_frame_rate"].as<double>();
+                    else
+                        depth_frame_rate = frame_rate;  // Default to main frame_rate
+
                     if (config["camera"]["calibration_file"])
                         calibration_path = config["camera"]["calibration_file"].as<std::string>();
                 }
@@ -132,11 +159,50 @@ namespace DepthVision {
                 if (config["depth"]) {
                     if (config["depth"]["min_depth"])
                         min_depth = config["depth"]["min_depth"].as<float>();
-                    
+
                     if (config["depth"]["max_depth"])
                         max_depth = config["depth"]["max_depth"].as<float>();
                 }
-                
+
+                // SGBM parameters
+                if (config["sgbm"]) {
+                    if (config["sgbm"]["num_disparities"])
+                        sgbm_num_disparities = config["sgbm"]["num_disparities"].as<int>();
+
+                    if (config["sgbm"]["block_size"])
+                        sgbm_block_size = config["sgbm"]["block_size"].as<int>();
+
+                    if (config["sgbm"]["min_disparity"])
+                        sgbm_min_disparity = config["sgbm"]["min_disparity"].as<int>();
+
+                    if (config["sgbm"]["uniqueness_ratio"])
+                        sgbm_uniqueness_ratio = config["sgbm"]["uniqueness_ratio"].as<int>();
+
+                    if (config["sgbm"]["speckle_window_size"])
+                        sgbm_speckle_window_size = config["sgbm"]["speckle_window_size"].as<int>();
+
+                    if (config["sgbm"]["speckle_range"])
+                        sgbm_speckle_range = config["sgbm"]["speckle_range"].as<int>();
+
+                    if (config["sgbm"]["pre_filter_cap"])
+                        sgbm_pre_filter_cap = config["sgbm"]["pre_filter_cap"].as<int>();
+
+                    if (config["sgbm"]["disp12_max_diff"])
+                        sgbm_disp12_max_diff = config["sgbm"]["disp12_max_diff"].as<int>();
+                }
+
+                // Preprocessing parameters
+                if (config["preprocessing"]) {
+                    if (config["preprocessing"]["enable_clahe"])
+                        enable_clahe = config["preprocessing"]["enable_clahe"].as<bool>();
+
+                    if (config["preprocessing"]["clip_limit"])
+                        clahe_clip_limit = config["preprocessing"]["clip_limit"].as<double>();
+
+                    if (config["preprocessing"]["tile_grid_size"])
+                        clahe_tile_grid_size = config["preprocessing"]["tile_grid_size"].as<int>();
+                }
+
                 // ROS parameters
                 if (config["ros"]) {
                     if (config["ros"]["camera_name"])

@@ -64,24 +64,40 @@ public:
         processor_ = std::make_unique<DepthVision::DepthProcessor>(*config_);
         
         // Create publishers
-        rgb_pub_ = image_transport::create_publisher(this, config_->camera_name + "/rgb/image_raw");
+        rgb_pub_ = image_transport::create_publisher(this, config_->camera_name + "/rgb/image_raw");  // Backward compat
         depth_pub_ = image_transport::create_publisher(this, config_->camera_name + "/depth/image_raw");
         depth_visual_pub_ = image_transport::create_publisher(this, config_->camera_name + "/depth/image_visual");
-        
+
+        // New stereo image publishers
+        left_raw_pub_ = image_transport::create_publisher(this, config_->camera_name + "/left/image_raw");
+        right_raw_pub_ = image_transport::create_publisher(this, config_->camera_name + "/right/image_raw");
+        left_rect_pub_ = image_transport::create_publisher(this, config_->camera_name + "/left/image_rect");
+        right_rect_pub_ = image_transport::create_publisher(this, config_->camera_name + "/right/image_rect");
+
         // Camera info publishers
         left_info_pub_ = this->create_publisher<sensor_msgs::msg::CameraInfo>(
-            config_->camera_name + "/rgb/camera_info", 10);
+            config_->camera_name + "/left/camera_info", 10);
+        right_info_pub_ = this->create_publisher<sensor_msgs::msg::CameraInfo>(
+            config_->camera_name + "/right/camera_info", 10);
         depth_info_pub_ = this->create_publisher<sensor_msgs::msg::CameraInfo>(
             config_->camera_name + "/depth/camera_info", 10);
-        
-        // Create timer for frame capture
-        double frame_period = 1.0 / config_->frame_rate;
+
+        // Compute depth skip ratio for separate RGB/depth rates
+        if (config_->depth_frame_rate > 0) {
+            depth_skip_ratio_ = static_cast<size_t>(std::round(config_->rgb_frame_rate / config_->depth_frame_rate));
+            if (depth_skip_ratio_ < 1) depth_skip_ratio_ = 1;
+        }
+
+        // Create timer for frame capture at RGB rate (faster)
+        double frame_period = 1.0 / config_->rgb_frame_rate;
         timer_ = this->create_wall_timer(
             std::chrono::duration<double>(frame_period),
             std::bind(&StereoDepthNode::captureCallback, this));
         
         RCLCPP_INFO(this->get_logger(), "Stereo depth node initialized");
-        RCLCPP_INFO(this->get_logger(), "Publishing at %.1f FPS", config_->frame_rate);
+        RCLCPP_INFO(this->get_logger(), "RGB publishing rate: %.1f FPS", config_->rgb_frame_rate);
+        RCLCPP_INFO(this->get_logger(), "Depth computation rate: %.1f FPS (every %zu frames)",
+                    config_->depth_frame_rate, depth_skip_ratio_);
     }
     
     ~StereoDepthNode() {
@@ -97,77 +113,111 @@ private:
             RCLCPP_ERROR(this->get_logger(), "Camera not available");
             return;
         }
-        
-        // Capture stereo frames
-        auto [left_frame, right_frame] = camera_->captureFrames();
-        
+
+        // Capture stereo frames (raw from camera)
+        auto [left_raw, right_raw] = camera_->captureFrames();
+
         // Validate frame capture
-        if (left_frame.empty() || right_frame.empty()) {
+        if (left_raw.empty() || right_raw.empty()) {
             RCLCPP_ERROR(this->get_logger(), "Failed to capture frames");
             return;
         }
-        
-        // Undistort frames if calibration is available
-        std::tie(left_frame, right_frame) = camera_->undistortFrames(left_frame, right_frame);
-        
-        // Compute depth using Q matrix from camera calibration
-        auto [depth_map, depth_vis, invalid_mask] = 
-            processor_->computeDepth(left_frame, right_frame, camera_->getQMatrix());
-        
-        // Create and publish messages
+
         auto current_time = this->now();
-        
-        // Prepare camera info messages
+
+        // Publish unrectified (raw) images
+        sensor_msgs::msg::Image::SharedPtr left_raw_msg =
+            cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", left_raw).toImageMsg();
+        left_raw_msg->header.stamp = current_time;
+        left_raw_msg->header.frame_id = config_->rgb_frame_id;
+        left_raw_pub_.publish(left_raw_msg);
+
+        sensor_msgs::msg::Image::SharedPtr right_raw_msg =
+            cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", right_raw).toImageMsg();
+        right_raw_msg->header.stamp = current_time;
+        right_raw_msg->header.frame_id = config_->rgb_frame_id;
+        right_raw_pub_.publish(right_raw_msg);
+
+        // Apply stereo rectification for proper epipolar alignment
+        auto [left_rect, right_rect] = camera_->rectifyFrames(left_raw, right_raw);
+
+        // Publish rectified images
+        sensor_msgs::msg::Image::SharedPtr left_rect_msg =
+            cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", left_rect).toImageMsg();
+        left_rect_msg->header.stamp = current_time;
+        left_rect_msg->header.frame_id = config_->rgb_frame_id;
+        left_rect_pub_.publish(left_rect_msg);
+
+        sensor_msgs::msg::Image::SharedPtr right_rect_msg =
+            cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", right_rect).toImageMsg();
+        right_rect_msg->header.stamp = current_time;
+        right_rect_msg->header.frame_id = config_->rgb_frame_id;
+        right_rect_pub_.publish(right_rect_msg);
+
+        // Publish backward-compatible RGB image (rectified left)
+        rgb_pub_.publish(left_rect_msg);
+
+        // Prepare and publish camera info messages
         auto left_info = camera_->getLeftCameraInfo();
         auto right_info = camera_->getRightCameraInfo();
-        
-        // Update timestamps
         left_info.header.stamp = current_time;
         right_info.header.stamp = current_time;
-        
-        // Publish RGB image
-        sensor_msgs::msg::Image::SharedPtr rgb_msg = 
-            cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", left_frame).toImageMsg();
-        rgb_msg->header.stamp = current_time;
-        rgb_msg->header.frame_id = config_->rgb_frame_id;
-        rgb_pub_.publish(rgb_msg);
-        
-        // Publish left camera info
         left_info_pub_->publish(left_info);
-        
-        // Publish depth image if valid
-        if (!depth_map.empty()) {
-            // Convert to ROS format (meters, 32FC1)
-            sensor_msgs::msg::Image::SharedPtr depth_msg = 
-                cv_bridge::CvImage(std_msgs::msg::Header(), "32FC1", depth_map).toImageMsg();
-            depth_msg->header.stamp = current_time;
-            depth_msg->header.frame_id = config_->depth_frame_id;
-            depth_pub_.publish(depth_msg);
-            
-            // Publish depth camera info (same as left camera info but with depth frame_id)
-            right_info.header.frame_id = config_->depth_frame_id;
-            depth_info_pub_->publish(right_info);
-            
-            // Publish visualization
-            if (!depth_vis.empty()) {
-                sensor_msgs::msg::Image::SharedPtr depth_vis_msg = 
-                    cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", depth_vis).toImageMsg();
-                depth_vis_msg->header.stamp = current_time;
-                depth_vis_msg->header.frame_id = config_->depth_frame_id;
-                depth_visual_pub_.publish(depth_vis_msg);
+        right_info_pub_->publish(right_info);
+
+        // Depth computation (only every Nth frame based on skip ratio)
+        frame_counter_++;
+        if (frame_counter_ % depth_skip_ratio_ == 0) {
+            // Compute depth using rectified frames and Q matrix
+            auto [depth_map, depth_vis, invalid_mask] =
+                processor_->computeDepth(left_rect, right_rect, camera_->getQMatrix());
+
+            // Publish depth image if valid
+            if (!depth_map.empty()) {
+                // Convert to ROS format (meters, 32FC1)
+                sensor_msgs::msg::Image::SharedPtr depth_msg =
+                    cv_bridge::CvImage(std_msgs::msg::Header(), "32FC1", depth_map).toImageMsg();
+                depth_msg->header.stamp = current_time;
+                depth_msg->header.frame_id = config_->depth_frame_id;
+                depth_pub_.publish(depth_msg);
+
+                // Publish depth camera info
+                right_info.header.frame_id = config_->depth_frame_id;
+                depth_info_pub_->publish(right_info);
+
+                // Publish visualization
+                if (!depth_vis.empty()) {
+                    sensor_msgs::msg::Image::SharedPtr depth_vis_msg =
+                        cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", depth_vis).toImageMsg();
+                    depth_vis_msg->header.stamp = current_time;
+                    depth_vis_msg->header.frame_id = config_->depth_frame_id;
+                    depth_visual_pub_.publish(depth_vis_msg);
+                }
             }
         }
     }
     
     // ROS publishers
-    image_transport::Publisher rgb_pub_;
+    image_transport::Publisher rgb_pub_;  // Keep for backward compatibility
     image_transport::Publisher depth_pub_;
     image_transport::Publisher depth_visual_pub_;
+
+    // New stereo image publishers
+    image_transport::Publisher left_raw_pub_;
+    image_transport::Publisher right_raw_pub_;
+    image_transport::Publisher left_rect_pub_;
+    image_transport::Publisher right_rect_pub_;
+
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr left_info_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr right_info_pub_;
     rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr depth_info_pub_;
-    
+
     // Timer for regular frame capture
     rclcpp::TimerBase::SharedPtr timer_;
+
+    // Frame counter for rate control
+    size_t frame_counter_ = 0;
+    size_t depth_skip_ratio_ = 1;
     
     // Configuration and components
     std::shared_ptr<DepthVision::ApplicationConfig> config_;

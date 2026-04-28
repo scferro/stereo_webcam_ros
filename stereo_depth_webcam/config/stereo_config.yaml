@@ -1,13 +1,31 @@
 camera:
-  index: 0                    # Camera device index
+  index: 5                    # Camera device index
   width: 640                  # Width of single camera frame
   height: 480                 # Height of camera frame
-  frame_rate: 10.0            # Camera frame rate
+  rgb_frame_rate: 10.0        # RGB image publishing rate (fast)
+  depth_frame_rate: 10.0      # Depth computation rate (slower, more expensive)
   calibration_file: "stereo_calibration.json"
 
 depth:
   min_depth: 0.1              # Minimum depth (meters)
   max_depth: 4.0              # Maximum depth (meters)
+
+# Stereo matching parameters (StereoSGBM) - Optimized for quality over speed
+sgbm:
+  num_disparities: 128        # Number of disparities (must be divisible by 16). Higher = larger depth range
+  block_size: 15              # Block size for matching - larger = smoother, more stable (was 9)
+  min_disparity: 0            # Minimum disparity value
+  uniqueness_ratio: 15        # Uniqueness ratio - higher = more confident matches only (was 10)
+  speckle_window_size: 250    # Speckle window size - larger = better noise removal (was 200)
+  speckle_range: 16           # Speckle range - larger = more aggressive filtering (was 8)
+  pre_filter_cap: 63          # Prefilter cap for normalization
+  disp12_max_diff: 2          # Maximum allowed difference - slightly more tolerant (was 1)
+
+# Image preprocessing options
+preprocessing:
+  enable_clahe: false         # Disable CLAHE - was adding artificial texture/noise
+  clip_limit: 2.0             # CLAHE clip limit for contrast enhancement
+  tile_grid_size: 8           # CLAHE tile grid size
 
 gpu:
   enabled: true               # Use GPU acceleration if available

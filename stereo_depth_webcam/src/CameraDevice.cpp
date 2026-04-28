@@ -9,9 +9,9 @@ namespace DepthVision {
             return;
         }
 
-        // Open camera
+        // Open camera (let OpenCV auto-detect best backend)
         camera_.open(config.camera_index, cv::CAP_V4L2);
-        
+
         if (!isOpen()) {
             Logger::log(Logger::Level::ERROR, 
                 "Failed to open camera with index " + std::to_string(config.camera_index));
@@ -49,6 +49,62 @@ namespace DepthVision {
             P_right_ = jsonToMat(calib_data["stereo"]["rectification"]["P2"]);
         }
 
+        // Load rectification transforms
+        if (calib_data["stereo"]["rectification"].contains("R1")) {
+            R1_ = jsonToMat(calib_data["stereo"]["rectification"]["R1"]);
+            Logger::log(Logger::Level::INFO, "Loaded R1 rectification matrix");
+        } else {
+            Logger::log(Logger::Level::ERROR, "R1 matrix not found in calibration data");
+        }
+
+        if (calib_data["stereo"]["rectification"].contains("R2")) {
+            R2_ = jsonToMat(calib_data["stereo"]["rectification"]["R2"]);
+            Logger::log(Logger::Level::INFO, "Loaded R2 rectification matrix");
+        } else {
+            Logger::log(Logger::Level::ERROR, "R2 matrix not found in calibration data");
+        }
+
+        // Initialize stereo rectification maps (computed once for efficiency)
+        if (!R1_.empty() && !R2_.empty()) {
+            Logger::log(Logger::Level::INFO,
+                "Initializing rectification maps for " +
+                std::to_string(config.single_size.width) + "x" +
+                std::to_string(config.single_size.height) + " images");
+
+            // Compute proper projection matrices for rectified images
+            // alpha=0 crops to valid pixels only, alpha=1 keeps all source pixels
+            cv::Mat P_new_left = cv::getOptimalNewCameraMatrix(
+                camera_matrix_left_, dist_coeffs_left_, config.single_size, 0);
+
+            cv::Mat P_new_right = cv::getOptimalNewCameraMatrix(
+                camera_matrix_right_, dist_coeffs_right_, config.single_size, 0);
+
+            Logger::log(Logger::Level::INFO,
+                "Computed new projection matrices (replacing bad P matrices from calibration)");
+
+            cv::initUndistortRectifyMap(
+                camera_matrix_left_, dist_coeffs_left_, R1_, P_new_left,
+                config.single_size, CV_16SC2,
+                map1_left_, map2_left_
+            );
+
+            cv::initUndistortRectifyMap(
+                camera_matrix_right_, dist_coeffs_right_, R2_, P_new_right,
+                config.single_size, CV_16SC2,
+                map1_right_, map2_right_
+            );
+
+            // Compute valid ROI after rectification
+            valid_roi_left_ = cv::getValidDisparityROI(
+                cv::Rect(0, 0, config.single_size.width, config.single_size.height),
+                cv::Rect(0, 0, config.single_size.width, config.single_size.height),
+                0, config.sgbm_num_disparities, config.sgbm_block_size
+            );
+            valid_roi_right_ = valid_roi_left_;  // Same for stereo pair
+
+            Logger::log(Logger::Level::INFO, "Stereo rectification maps initialized");
+        }
+
         // Log calibration details
         Logger::log(Logger::Level::INFO, "Camera calibration loaded successfully");
     }
@@ -82,23 +138,91 @@ namespace DepthVision {
     }
     
     std::pair<cv::Mat, cv::Mat> CameraDevice::undistortFrames(
-        const cv::Mat& left_frame, 
+        const cv::Mat& left_frame,
         const cv::Mat& right_frame
     ) {
         // If no calibration data, return original frames
         if (camera_matrix_left_.empty() || camera_matrix_right_.empty()) {
             return {left_frame, right_frame};
         }
-        
+
         cv::Mat left_undistorted, right_undistorted;
-        cv::undistort(left_frame, left_undistorted, 
+        cv::undistort(left_frame, left_undistorted,
             camera_matrix_left_, dist_coeffs_left_);
-        cv::undistort(right_frame, right_undistorted, 
+        cv::undistort(right_frame, right_undistorted,
             camera_matrix_right_, dist_coeffs_right_);
-        
+
         return {left_undistorted, right_undistorted};
     }
-    
+
+    std::pair<cv::Mat, cv::Mat> CameraDevice::rectifyFrames(
+        const cv::Mat& left_frame,
+        const cv::Mat& right_frame
+    ) {
+        // Validate input frames
+        if (left_frame.empty() || right_frame.empty()) {
+            Logger::log(Logger::Level::ERROR,
+                "Empty input frames to rectifyFrames()");
+            return {left_frame, right_frame};
+        }
+
+        // If no rectification maps, return original frames
+        if (map1_left_.empty() || map1_right_.empty()) {
+            static bool logged_no_maps = false;
+            if (!logged_no_maps) {
+                Logger::log(Logger::Level::WARNING,
+                    "Rectification maps not available, returning unrectified frames");
+                logged_no_maps = true;
+            }
+            return {left_frame, right_frame};
+        }
+
+        // Log dimensions on first call
+        static bool logged_dims = false;
+        if (!logged_dims) {
+            Logger::log(Logger::Level::INFO,
+                "Rectifying frames: input=" + std::to_string(left_frame.cols) + "x" + std::to_string(left_frame.rows) +
+                " type=" + std::to_string(left_frame.type()) +
+                ", map1=" + std::to_string(map1_left_.cols) + "x" + std::to_string(map1_left_.rows) +
+                " type=" + std::to_string(map1_left_.type()));
+            logged_dims = true;
+        }
+
+        cv::Mat left_rectified, right_rectified;
+
+        // Apply rectification using precomputed maps (fast)
+        try {
+            cv::remap(left_frame, left_rectified, map1_left_, map2_left_, cv::INTER_LINEAR);
+            cv::remap(right_frame, right_rectified, map1_right_, map2_right_, cv::INTER_LINEAR);
+
+            // Validate output
+            if (left_rectified.empty() || right_rectified.empty()) {
+                Logger::log(Logger::Level::ERROR, "Rectification produced empty images");
+                return {left_frame, right_frame};
+            }
+
+            // Check if images are all black (debug)
+            static bool logged_content = false;
+            if (!logged_content) {
+                cv::Mat gray;
+                cv::cvtColor(left_rectified, gray, cv::COLOR_BGR2GRAY);
+                double min_val, max_val;
+                cv::minMaxLoc(gray, &min_val, &max_val);
+                Logger::log(Logger::Level::INFO,
+                    "Rectified image pixel range: min=" + std::to_string(min_val) +
+                    ", max=" + std::to_string(max_val) +
+                    ", size=" + std::to_string(left_rectified.cols) + "x" + std::to_string(left_rectified.rows));
+                logged_content = true;
+            }
+        } catch (const cv::Exception& e) {
+            Logger::log(Logger::Level::ERROR,
+                "Rectification failed: " + std::string(e.what()));
+            return {left_frame, right_frame};
+        }
+
+        return {left_rectified, right_rectified};
+    }
+
     bool CameraDevice::isOpen() const {
         return camera_.isOpened();
     }

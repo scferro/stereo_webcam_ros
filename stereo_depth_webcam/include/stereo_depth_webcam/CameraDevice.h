@@ -16,10 +16,16 @@ namespace DepthVision {
         
         // Apply camera calibration/undistortion
         std::pair<cv::Mat, cv::Mat> undistortFrames(
-            const cv::Mat& left_frame, 
+            const cv::Mat& left_frame,
             const cv::Mat& right_frame
         );
-        
+
+        // Apply stereo rectification (proper alignment for stereo matching)
+        std::pair<cv::Mat, cv::Mat> rectifyFrames(
+            const cv::Mat& left_frame,
+            const cv::Mat& right_frame
+        );
+
         // Getters for key calibration matrices
         cv::Mat getQMatrix() const { return Q_matrix_; }
         
@@ -53,7 +59,17 @@ namespace DepthVision {
         cv::Mat T_matrix_;
         cv::Mat P_left_;
         cv::Mat P_right_;
-        
+        cv::Mat R1_;  // Rectification transform for left camera
+        cv::Mat R2_;  // Rectification transform for right camera
+
+        // Rectification maps (computed once, applied many times)
+        cv::Mat map1_left_, map2_left_;
+        cv::Mat map1_right_, map2_right_;
+
+        // Valid ROI after rectification
+        cv::Rect valid_roi_left_;
+        cv::Rect valid_roi_right_;
+
         ApplicationConfig config_;
     };
 }
